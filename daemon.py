@@ -25,11 +25,12 @@ from aiohttp import web
 
 from config import config
 from lark_bot import LarkBot
-from registry import SessionRegistry
+from registry import SessionRegistry, is_user_stopped, read_session_tags
 from screen_manager import ScreenManager
 from ide_control import ide_control
 from agent_state import read_agent_state
 from dispatch import send_to_session
+from process_scan import scan_agent_processes
 
 
 def setup_logging() -> None:
@@ -498,41 +499,24 @@ class Daemon:
         """
         import uuid as _uuid
 
-        # 获取已注册的 PID 集合（包括 stopped 的 — 防止重复注册已停止的进程）
+        # 活跃 PID 与用户主动停止的 PID 保留原记录；其他停止记录可按存活进程恢复。
         registered_pids = set()
+        recoverable_by_pid: dict[int, list[dict]] = {}
         all_sessions = self.registry.list()
         for s in all_sessions:
             pid = s.get("pid", 0)
-            if pid:
+            if not pid:
+                continue
+            if s.get("status") != "stopped" or is_user_stopped(s):
                 registered_pids.add(pid)
+            else:
+                recoverable_by_pid.setdefault(pid, []).append(s)
 
-        # 扫描当前 agent 进程（claude 与 opencode）
-        # 支持的 agent 二进制名
-        agent_binaries = {"claude", "opencode"}
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "ps", "-eo", "pid,tty,comm",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await proc.communicate()
-            claude_pids = set()
-            pid_agent_map: dict[int, str] = {}  # pid → agent 类型（claude/opencode）
-            pid_tty_map: dict[int, str] = {}  # pid → tty，注册时存入 tags，便于按 TTY 定位终端 tab
-            for line in stdout.decode().splitlines():
-                parts = line.strip().split(None, 2)
-                if len(parts) < 3:
-                    continue
-                pid_str, tty, comm = parts
-                if comm in agent_binaries and tty != "??":
-                    try:
-                        pid = int(pid_str)
-                        claude_pids.add(pid)
-                        pid_agent_map[pid] = comm
-                        pid_tty_map[pid] = tty
-                    except ValueError:
-                        continue
-        except Exception:
-            return
+        # 扫描支持普通命令、绝对路径与已绑定会话的后台 spare 进程。
+        processes = await asyncio.to_thread(scan_agent_processes, True)
+        claude_pids = {process.pid for process in processes}
+        pid_agent_map = {process.pid: process.agent for process in processes}
+        pid_tty_map = {process.pid: process.tty for process in processes}
 
         # 排除 daemon 自身的进程和 screen 子进程
         import os as _os
@@ -579,6 +563,14 @@ class Daemon:
         # 注册新发现的进程
         for pid in sorted(claude_pids):
             if pid in registered_pids:
+                continue
+
+            # 历史版本可能把绝对路径形式的活跃进程误标为 stopped，原地恢复避免重复会话。
+            recoverable = recoverable_by_pid.get(pid, [])
+            if recoverable:
+                existing = max(recoverable, key=lambda s: s.get("updated_at", 0))
+                self.registry.update(existing["id"], status="running")
+                logger.info("Recovered live session: %s pid=%d", existing["id"][:8], pid)
                 continue
 
             # 获取进程详细信息
@@ -667,12 +659,13 @@ class Daemon:
             )
             logger.info("Auto-discovered new session: %s (%s) pid=%d type=%s agent=%s", session_id[:8], name, pid, stype, agent)
 
-        # 回填：已注册的 terminal session 如果 tags 里没有 tty，按 pid 补上
+        # 回填：已注册的 terminal session 如果 tags 里没有 tty，按 pid 补上。
+        # 数据库返回 JSON 字符串，必须先反序列化，否则会清掉 user_stopped 等其他标签。
         for s in all_sessions:
             if s.get("session_type") != "terminal":
                 continue
-            tags = s.get("tags", {}) or {}
-            if isinstance(tags, dict) and tags.get("tty"):
+            tags = read_session_tags(s)
+            if tags.get("tty"):
                 continue
             spid = s.get("pid", 0)
             tty = pid_tty_map.get(spid, "")
@@ -688,9 +681,8 @@ class Daemon:
                 except Exception:
                     tty = ""
             if tty and tty != "??":
-                new_tags = dict(tags) if isinstance(tags, dict) else {}
-                new_tags["tty"] = tty
-                self.registry.update(s["id"], tags=json.dumps(new_tags, ensure_ascii=False))
+                tags["tty"] = tty
+                self.registry.update(s["id"], tags=json.dumps(tags, ensure_ascii=False))
 
     async def event_consume_loop(self, event_key: str = "im.message.receive_v1", handler=None):
         """Consume Lark events via lark-cli (消息 + 卡片按钮共用)

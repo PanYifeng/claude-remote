@@ -1,11 +1,32 @@
 """Session 注册表 — SQLite 持久化存储"""
 
+from __future__ import annotations
+
 import json
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Optional
+
+
+def read_session_tags(session: dict) -> dict:
+    """反序列化会话标签，任何时候都不应因读写标签而丢失其他字段。"""
+    tags = session.get("tags", {})
+    if isinstance(tags, dict):
+        return tags
+    if isinstance(tags, str):
+        try:
+            parsed = json.loads(tags)
+            return parsed if isinstance(parsed, dict) else {}
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return {}
+
+
+def is_user_stopped(session: dict) -> bool:
+    """识别用户主动停止的会话，兼容数据库与内存中的 tags 格式。"""
+    return bool(read_session_tags(session).get("user_stopped"))
 
 
 class SessionRegistry:

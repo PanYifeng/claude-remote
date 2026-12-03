@@ -29,6 +29,9 @@ import time
 import uuid
 from pathlib import Path
 
+from process_scan import AgentProcess, is_auxiliary_command, scan_agent_processes
+from registry import is_user_stopped
+
 DAEMON_URL = os.getenv("CCR_DAEMON_URL", "http://localhost:9998")
 try:
     CLAUDE_REMOTE_DIR = Path(__file__).parent.resolve()
@@ -37,81 +40,42 @@ except NameError:
 
 
 def find_claude_processes() -> list[dict]:
-    """查找所有运行中的 claude / opencode 进程
-
-    匹配 claude 与 opencode 二进制进程，不匹配包含关键词的 shell 命令。
-
-    Returns:
-        [{"pid": int, "tty": str, "cmd": str, "cwd": str, "agent": str}, ...]
-    """
-    # 支持的 agent 二进制名 → agent 类型
-    agent_binaries = {"claude", "opencode"}
+    """查找所有运行中的 agent 进程，补齐注册所需的信息。"""
     processes = []
-    try:
-        # 方式一：通过 ps -e 列出所有进程，用 comm 匹配 agent 二进制
-        result = subprocess.run(
-            ["ps", "-eo", "pid,tty,comm"],
-            capture_output=True, text=True, timeout=5,
-        )
-        agent_pids: dict[int, str] = {}  # pid → agent 类型
-        for line in result.stdout.splitlines():
-            parts = line.strip().split(None, 2)
-            if len(parts) < 3:
-                continue
-            pid_str, tty, comm = parts
-            # 只匹配真正的 agent 二进制名
-            if comm not in agent_binaries:
-                continue
-            try:
-                agent_pids[int(pid_str)] = comm
-            except ValueError:
-                continue
-
-        if not agent_pids:
-            return []
-
-        # 方式二：获取这些进程的详细信息
-        for pid in sorted(agent_pids):
-            agent = agent_pids[pid]
-            # 获取完整命令行
-            cmd_proc = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "command="],
-                capture_output=True, text=True, timeout=3,
-            )
-            cmd = cmd_proc.stdout.strip()[:80]
-
-            # 获取 TTY
-            tty_proc = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "tty="],
-                capture_output=True, text=True, timeout=3,
-            )
-            tty = tty_proc.stdout.strip()
-
-            # 获取工作目录
-            cwd = ""
-            try:
-                cwd_proc = subprocess.run(
-                    ["lsof", "-p", str(pid), "-Fn", "-a", "-d", "cwd"],
-                    capture_output=True, text=True, timeout=3,
-                )
-                for cl in cwd_proc.stdout.splitlines():
-                    if cl.startswith("n/"):
-                        cwd = cl[1:]
-                        break
-            except Exception:
-                pass
-
-            processes.append({
-                "pid": pid,
-                "tty": tty,
-                "cmd": cmd,
-                "cwd": cwd or os.getcwd(),
-                "agent": agent,
-            })
-    except Exception as e:
-        print(f"扫描进程失败: {e}", file=sys.stderr)
-
+    for process in sorted(scan_agent_processes(), key=lambda item: item.pid):
+        try:
+            details = _read_process_details(process)
+            if not is_auxiliary_command(details["cmd"]):
+                processes.append(details)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"Failed to inspect process {process.pid}: {exc}", file=sys.stderr)
     return processes
+
+
+def _read_process_details(process: AgentProcess) -> dict:
+    """读取单个进程的完整命令行与工作目录。"""
+    pid = process.pid
+    cmd_proc = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "command="],
+        capture_output=True, text=True, timeout=3,
+    )
+    cwd = ""
+    try:
+        cwd_proc = subprocess.run(
+            ["lsof", "-p", str(pid), "-Fn", "-a", "-d", "cwd"],
+            capture_output=True, text=True, timeout=3,
+        )
+        for line in cwd_proc.stdout.splitlines():
+            if line.startswith("n/"):
+                cwd = line[1:]
+                break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {
+        "pid": pid, "tty": process.tty,
+        "cmd": cmd_proc.stdout.strip()[:80],
+        "cwd": cwd or str(Path.cwd()), "agent": process.agent,
+    }
 
 
 def detect_process_type(proc: dict) -> tuple[str, str]:
@@ -282,14 +246,7 @@ def main() -> None:
                 if existing:
                     sid = existing["id"]
                     # Don't re-activate user-stopped sessions
-                    tags = existing.get("tags", {})
-                    if isinstance(tags, str):
-                        try:
-                            tags = json.loads(tags)
-                        except json.JSONDecodeError:
-                            tags = {}
-                    user_stopped = tags.get("user_stopped", False)
-                    if user_stopped:
+                    if is_user_stopped(existing):
                         continue
                     # Re-activate stopped sessions with alive processes
                     if existing.get("status") == "stopped":
